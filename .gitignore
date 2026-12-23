@@ -1,0 +1,44 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Test, coverage, lint, and type-check caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pyre/
+.pytype/
+.hypothesis/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+.tox/
+.nox/
+
+# Virtual environments and local Python versions
+.venv/
+venv/
+env/
+ENV/
+.python-version
+
+# Python build and packaging artifacts
+build/
+dist/
+site/
+*.egg
+*.egg-info/
+.eggs/
+pip-wheel-metadata/
+*.so
+
+# Notebook and IDE-generated Python state
+.ipynb_checkpoints/
+
+# Experiment outputs
+runs/
+
+# Local scripts may contain company-specific paths and information
+/scripts/

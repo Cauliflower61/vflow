@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vflow"
+version = "0.2.0"
+description = "Lightweight PyTorch-native distributed training framework for video & multimodal generation."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "colorlog>=6.7",
+    "einops>=0.7",
+    "numpy>=1.24",
+    "peft>=0.12",
+    "pyyaml>=6.0",
+    "safetensors>=0.4",
+    "tensorboard>=2.14",
+    "torch>=2.5",
+    "transformers>=4.45",
+    "tyro>=0.8",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["core*", "example*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["core", "example"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

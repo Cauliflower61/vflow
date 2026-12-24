@@ -148,11 +148,12 @@ class WanNFTTrainer(NFTTrainer):
         prompt_embeds: torch.Tensor,
         *,
         neg_prompt_embeds: torch.Tensor | None = None,
+        guidance_scale: float | None = None,
     ) -> torch.Tensor:
         model_dtype = _unwrap_dit(self.generator).patch_embedding.weight.dtype
         x_in = x.to(model_dtype)
         t_2d = t_tensor[:, None].expand(-1, x.shape[2])
-        scale = self.config.guidance_scale
+        scale = self.config.guidance_scale if guidance_scale is None else guidance_scale
         if scale <= 1.0:
             return self.generator(x_in, t_2d, prompt_embeds.to(model_dtype))
 
@@ -193,6 +194,8 @@ class WanNFTTrainer(NFTTrainer):
         noisy: torch.Tensor,
         sigma: torch.Tensor,
         batch: dict[str, Any],
+        *,
+        guidance_scale: float | None = None,
     ) -> torch.Tensor:
         assert self.noise_scheduler is not None
         return self._wan_velocity(
@@ -200,6 +203,7 @@ class WanNFTTrainer(NFTTrainer):
             self.noise_scheduler.timesteps(sigma),
             batch["prompt_embeds"],
             neg_prompt_embeds=batch.get("neg_prompt_embeds"),
+            guidance_scale=guidance_scale,
         )
 
     def _rollout_group(
@@ -211,6 +215,9 @@ class WanNFTTrainer(NFTTrainer):
             batch=batch,
             shape=batch["latent_shape"],
             predict_velocity_fn=lambda x, sigma: self._predict_velocity(x, sigma, batch),
+            train_velocity_fn=lambda x, sigma: self._predict_velocity(
+                x, sigma, batch, guidance_scale=1.0
+            ),
             score_reward_fn=lambda clean: self._score_reward(clean, batch),
             sample_sigma_fn=lambda clean: self.noise_scheduler.sample_sigmas(
                 clean.shape[0], generator=self.rng, device=clean.device
@@ -230,7 +237,9 @@ class WanNFTTrainer(NFTTrainer):
         sample: NFTSample,
         advantage: torch.Tensor,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        velocity = self._predict_velocity(sample.noisy, sample.sigma, sample.batch)
+        velocity = self._predict_velocity(
+            sample.noisy, sample.sigma, sample.batch, guidance_scale=1.0
+        )
         return self.compute_nft_loss(
             clean=sample.clean,
             noisy=sample.noisy,

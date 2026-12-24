@@ -168,9 +168,11 @@ def rollout_flow_nft(
     rng: torch.Generator | None,
     cache_ref_velocity: bool = False,
     reference_context_fn: Callable[[], AbstractContextManager[Any]] | None = None,
+    train_velocity_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
 ) -> tuple[list[NFTSample], torch.Tensor, dict[str, torch.Tensor]]:
     """Run Euler ODE rollout + forward re-noising for a single DiffusionNFT prompt group."""
     sigmas = shift_sigmas(torch.linspace(1.0, 0.0, num_steps + 1, device=device), shift)
+    target_velocity_fn = train_velocity_fn or predict_velocity_fn
 
     samples: list[NFTSample] = []
     rewards: list[torch.Tensor] = []
@@ -201,7 +203,7 @@ def rollout_flow_nft(
                 clean.shape, device=clean.device, dtype=torch.float32, generator=rng
             )
             noisy = torch.lerp(clean.float(), noise, sigma_view)
-            old_velocity = predict_velocity_fn(noisy, sigma)
+            old_velocity = target_velocity_fn(noisy, sigma)
             group_samples.append(
                 NFTSample(
                     batch=batch,
@@ -217,7 +219,7 @@ def rollout_flow_nft(
             ref_ctx = reference_context_fn() if reference_context_fn is not None else nullcontext()
             with ref_ctx:
                 for sample in group_samples:
-                    sample.ref_velocity = predict_velocity_fn(sample.noisy, sample.sigma).detach()
+                    sample.ref_velocity = target_velocity_fn(sample.noisy, sample.sigma).detach()
 
         for sample in group_samples:
             samples.append(sample)

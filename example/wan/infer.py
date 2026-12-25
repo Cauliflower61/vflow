@@ -15,8 +15,14 @@ import torch
 import torch.distributed as dist
 import tyro
 
-from core.common import CheckpointManager, ModelManager
-from core.config import CheckpointConfig, DistributedConfig, FSDPConfig, ParallelConfig
+from core.common import CheckpointManager, LoRAManager, ModelManager
+from core.config import (
+    CheckpointConfig,
+    DistributedConfig,
+    FSDPConfig,
+    LoRAConfig,
+    ParallelConfig,
+)
 from core.distributed import ContextParallel, DistributedManager
 from example.lingbot_video.config import DEFAULT_NEGATIVE_PROMPT, LingBotRewardConfig
 from example.lingbot_video.reward import VideoRewardModel
@@ -72,6 +78,8 @@ class WanInferConfig:
     cp: int = 1
     skip_existing: bool = False
     reward_checkpoint_path: str = ""
+    reward_base_model_path: str = ""
+    lora: LoRAConfig = field(default_factory=LoRAConfig)
     generator: WanModelConfig = field(default_factory=WanModelConfig)
 
 
@@ -155,7 +163,19 @@ def _build_generator(
         for name in fp32_modules:
             if hasattr(model, name):
                 getattr(model, name).to(dtype=torch.float32)
-        if is_dcp:
+        if is_dcp and cfg.lora.enabled:
+            ckpt_mgr.load_weights(model, str(model_cfg.model_dir), strict=True)
+            model = LoRAManager(cfg.lora).apply(model).to(device=dist_mgr.device)
+            ckpt_mgr.load_dcp_weights(
+                model,
+                weight_path,
+                component="generator",
+                use_ema=cfg.use_ema,
+                trainable_only=True,
+                strict=False,
+            )
+            model = model.merge_and_unload()
+        elif is_dcp:
             ckpt_mgr.load_dcp_weights(
                 model, weight_path, component="generator", use_ema=cfg.use_ema, strict=True
             )
@@ -342,7 +362,11 @@ def main(cfg: WanInferConfig) -> None:
 
     if dist_mgr.is_master and cfg.reward_checkpoint_path:
         rm = VideoRewardModel(
-            LingBotRewardConfig(checkpoint_path=cfg.reward_checkpoint_path, dtype="bfloat16"),
+            LingBotRewardConfig(
+                checkpoint_path=cfg.reward_checkpoint_path,
+                base_model_path=cfg.reward_base_model_path,
+                dtype="bfloat16",
+            ),
             device=device,
         )
         results: list[dict[str, object]] = []

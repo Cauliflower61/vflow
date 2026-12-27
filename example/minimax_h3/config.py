@@ -114,13 +114,15 @@ class H3EncoderConfig:
 
 @dataclass(kw_only=True, slots=True)
 class H3DatasetConfig:
-    """Online raw video + prompt dataset config aligned with MiniMax-H3 specs.
+    """Dataset config for MiniMax-H3 SFT (raw video manifests or pre-extracted ``*.pt`` latents).
 
     Defaults match 832x480, 24 fps, 73 frames (17n+5).
-    Supports ``.parquet`` (file or directory), ``.json``, and ``.jsonl`` manifests.
+    ``format="auto"`` selects ``LatentDataset`` for ``*.pt`` shard directories and
+    ``VideoDataset`` for ``.parquet`` / ``.json`` / ``.jsonl`` manifests.
     """
 
     path: str = ""
+    format: Literal["auto", "video", "latent"] = "auto"
     height: int = 480
     width: int = 832
     num_frames: int = 73
@@ -213,6 +215,7 @@ class H3SFTConfig:
     )
     prompt_dropout_prob: float = 0.1
     negative_prompt: str = " "
+    training_cfg_scale: float = 1.0
 
     def __post_init__(self) -> None:
         if self.dataloader.batch_size != 1:
@@ -223,6 +226,10 @@ class H3SFTConfig:
         if not 0.0 <= self.prompt_dropout_prob <= 1.0:
             raise ValueError(
                 f"prompt_dropout_prob must be in [0, 1], got {self.prompt_dropout_prob}"
+            )
+        if self.training_cfg_scale < 1.0:
+            raise ValueError(
+                f"training_cfg_scale must be >= 1.0, got {self.training_cfg_scale}"
             )
         if not self.encoder.model_dir and self.generator.path:
             self.encoder.model_dir = self.generator.path

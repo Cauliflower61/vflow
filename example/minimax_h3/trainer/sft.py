@@ -11,7 +11,7 @@ from torch import nn
 
 from core.trainer import SFTTrainer
 from example.minimax_h3.config import H3EncoderConfig, H3ModelConfig, H3SFTConfig
-from example.minimax_h3.dataset import VideoDataset
+from example.minimax_h3.dataset import LatentDataset, VideoDataset
 from example.minimax_h3.encoder import MiniMaxH3Encoder
 from example.minimax_h3.model import MiniMaxH3DiT
 from example.minimax_h3.model.packing import build_t2v_inputs, patchify_video_latents
@@ -30,12 +30,20 @@ class MiniMaxH3SFTTrainer(SFTTrainer):
     def __init__(self, config: H3SFTConfig) -> None:
         super().__init__(config)
         self._silence_latents: torch.Tensor | None = None
+        self._uncond_text: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def _build_dataloader(self) -> None:
-        self.dataloader = self.data_mgr.build_train(
-            VideoDataset(self.config.dataset),
-            self.config.dataloader,
-        )
+        dataset_cfg = self.config.dataset
+        fmt = dataset_cfg.format
+        if fmt == "auto":
+            data_path = Path(dataset_cfg.path)
+            is_video_manifest = (
+                data_path.suffix in {".parquet", ".json", ".jsonl"}
+                or (data_path.is_dir() and any(data_path.glob("*.parquet")))
+            )
+            fmt = "video" if is_video_manifest else "latent"
+        dataset = LatentDataset(dataset_cfg) if fmt == "latent" else VideoDataset(dataset_cfg)
+        self.dataloader = self.data_mgr.build_train(dataset, self.config.dataloader)
         self.logger.log_data_info(self.dataloader)
 
     def _build_encoder(self, config: H3EncoderConfig) -> MiniMaxH3Encoder | None:
@@ -112,6 +120,17 @@ class MiniMaxH3SFTTrainer(SFTTrainer):
         out["audio_latents"] = self._get_silence_latents()
         return out
 
+    @torch.no_grad()
+    def _get_uncond_text(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._uncond_text is None:
+            if self.encoder is None:
+                raise RuntimeError(
+                    "Text encoder is required for training_cfg_scale > 1.0."
+                )
+            embeds, tags = self.encoder.encode_text(self.config.negative_prompt)
+            self._uncond_text = (embeds.to(self.dist_mgr.device), tags.to(self.dist_mgr.device))
+        return self._uncond_text
+
     def _train_one_step(self, batch: dict[str, Any]) -> torch.Tensor:
         assert self.noise_scheduler is not None
         latents = batch["latents"]
@@ -132,20 +151,39 @@ class MiniMaxH3SFTTrainer(SFTTrainer):
         noisy_video = self.noise_scheduler.add_noise(clean_video, video_noise, vs)
         noisy_audio = self.noise_scheduler.add_noise(silence, audio_noise, aus)
 
-        inputs = build_t2v_inputs(
-            noisy_video,
-            noisy_audio,
-            batch["prompt_embeds"][None],
-            batch["text_token_tags"],
-            latent_shape=tuple(latents.shape[2:]),
-            fps=self.config.dataset.fps,
-            video_sigma=vs[0],
-            audio_sigma=aus[0],
-        )
+        latent_shape = tuple(latents.shape[2:])
+        scale = self.config.training_cfg_scale
         with torch.autocast(device_type=self.dist_mgr.device.type, enabled=False):
+            if scale > 1.0:
+                uncond_embeds, uncond_tags = self._get_uncond_text()
+                uncond_inputs = build_t2v_inputs(
+                    noisy_video,
+                    noisy_audio,
+                    uncond_embeds[None],
+                    uncond_tags,
+                    latent_shape=latent_shape,
+                    fps=self.config.dataset.fps,
+                    video_sigma=vs[0],
+                    audio_sigma=aus[0],
+                )
+                with torch.no_grad():
+                    unconditional, _ = self.generator(**uncond_inputs)
+            inputs = build_t2v_inputs(
+                noisy_video,
+                noisy_audio,
+                batch["prompt_embeds"][None],
+                batch["text_token_tags"],
+                latent_shape=latent_shape,
+                fps=self.config.dataset.fps,
+                video_sigma=vs[0],
+                audio_sigma=aus[0],
+            )
             pred_video, _ = self.generator(**inputs)
+        pred_video = pred_video.float()
+        if scale > 1.0:
+            pred_video = (pred_video + (scale - 1.0) * unconditional.float()) / scale
         target_video = self.noise_scheduler.training_target(clean_video, video_noise)
-        return F.mse_loss(pred_video.float(), target_video.float())
+        return F.mse_loss(pred_video, target_video.float())
 
 
 if __name__ == "__main__":

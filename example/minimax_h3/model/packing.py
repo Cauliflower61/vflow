@@ -62,6 +62,27 @@ def patchify_video_latents(
     return latents.reshape(-1, channels * patch_t * patch_h * patch_w).contiguous()
 
 
+def unpatchify_video_tokens(
+    tokens: torch.Tensor,
+    num_frames: int,
+    height: int,
+    width: int,
+    channels: int = 24,
+    patch_size: tuple[int, int, int] = (1, 2, 2),
+) -> torch.Tensor:
+    """Unpack ``[B, N, C*pt*ph*pw]`` (or ``[N, D]``) tokens back to ``[B, C, T, H, W]``."""
+    patch_t, patch_h, patch_w = patch_size
+    if tokens.ndim == 2:
+        tokens = tokens.unsqueeze(0)
+    batch_size = tokens.shape[0]
+    grid_t, grid_h, grid_w = num_frames // patch_t, height // patch_h, width // patch_w
+    x = tokens.reshape(
+        batch_size, grid_t, grid_h, grid_w, channels, patch_t, patch_h, patch_w
+    )
+    x = x.permute(0, 4, 1, 5, 2, 6, 3, 7)
+    return x.reshape(batch_size, channels, num_frames, height, width).contiguous()
+
+
 def _spatial_position_grid(dim: int, patch: int, sqrt_area: float) -> torch.Tensor:
     ratio = dim / sqrt_area
     left = (1.0 - ratio) / 2.0
@@ -207,4 +228,5 @@ __all__ = [
     "build_packed_sequence",
     "build_t2v_inputs",
     "patchify_video_latents",
+    "unpatchify_video_tokens",
 ]

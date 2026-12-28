@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 from torch.distributed.tensor import DTensor
@@ -255,10 +256,32 @@ class GroupTopKRouter(nn.Module):
         self.route_scale = route_scale
         self.weight = nn.Parameter(torch.empty(num_experts, hidden_size))
         self.register_buffer("e_score_correction_bias", torch.zeros(num_experts), persistent=True)
+        self._expert_load: torch.Tensor | None = None
 
     def reset_parameters(self) -> None:
         nn.init.kaiming_uniform_(self.weight, a=math.sqrt(5))
         nn.init.zeros_(self.e_score_correction_bias)
+        self._expert_load = None
+
+    def record_load(self, counts: torch.Tensor) -> None:
+        """Accumulate per-expert routed token counts during training forwards."""
+        if not (self.training and torch.is_grad_enabled()):
+            return
+        with torch.no_grad():
+            counts_fp32 = counts.detach().to(dtype=torch.float32)
+            if self._expert_load is None or self._expert_load.device != counts_fp32.device:
+                self._expert_load = counts_fp32.clone()
+            else:
+                self._expert_load.add_(counts_fp32)
+
+    @torch.no_grad()
+    def pop_expert_load(self, device: torch.device) -> torch.Tensor:
+        """Return and clear the accumulated per-expert token load."""
+        if self._expert_load is None:
+            return torch.zeros(self.num_experts, device=device, dtype=torch.float32)
+        load = self._expert_load
+        self._expert_load = None
+        return load.to(device=device, dtype=torch.float32)
 
     def _group_limited_topk(self, scores_for_choice: torch.Tensor) -> torch.Tensor:
         num_tokens = scores_for_choice.shape[0]
@@ -446,6 +469,7 @@ class LingBotSparseMoE(nn.Module):
 
         counts = torch.zeros(self.num_experts, device=tokens.device, dtype=torch.int64)
         counts.scatter_add_(0, active_experts, torch.ones_like(active_experts, dtype=torch.int64))
+        self.router.record_load(counts)
 
         sort_order = torch.argsort(active_experts, stable=True)
         sorted_positions = active_positions[sort_order]
@@ -721,6 +745,44 @@ class LingBotVideoDiT(nn.Module):
             .permute(0, 7, 1, 4, 2, 5, 3, 6)
             .reshape(bsz, c_out, frames, height, width)
         )
+
+    @torch.no_grad()
+    def update_router_bias(self, update_speed: float) -> dict[str, float]:
+        """Apply DeepSeek-V3 auxiliary-loss-free load balancing to all MoE router biases."""
+        routers = [
+            block.ffn.router
+            for block in self.blocks
+            if isinstance(block.ffn, LingBotSparseMoE)
+        ]
+        if not routers:
+            return {}
+
+        device = routers[0].e_score_correction_bias.device
+        loads = torch.stack([router.pop_expert_load(device) for router in routers], dim=0)
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            dist.all_reduce(loads, op=dist.ReduceOp.SUM)
+
+        has_tokens = loads.sum(dim=-1) > 0
+        if not bool(has_tokens.any()):
+            return {}
+
+        avg_load = loads.mean(dim=-1, keepdim=True)
+        bias_abs_sum = 0.0
+        for idx, router in enumerate(routers):
+            bias = router.e_score_correction_bias
+            bias_local = bias.to_local() if isinstance(bias, DTensor) else bias
+            if update_speed > 0.0 and bool(has_tokens[idx]):
+                delta = torch.sign(avg_load[idx] - loads[idx]) * update_speed
+                bias_local.add_(delta.to(dtype=bias_local.dtype))
+            bias_abs_sum += float(bias_local.float().abs().mean().item())
+
+        active_loads = loads[has_tokens]
+        active_avg = avg_load[has_tokens].squeeze(-1).clamp_min(1.0)
+        load_imbalance = (active_loads.max(dim=-1).values / active_avg).mean().item()
+        return {
+            "moe/load_max_over_mean": float(load_imbalance),
+            "moe/bias_abs_mean": bias_abs_sum / len(routers),
+        }
 
 
 __all__ = [

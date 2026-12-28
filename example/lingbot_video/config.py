@@ -243,11 +243,16 @@ class LingBotSFTConfig:
     )
     prompt_dropout_prob: float = 0.1
     negative_prompt: str = DEFAULT_NEGATIVE_PROMPT
+    router_bias_update_speed: float = 1e-3
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.prompt_dropout_prob <= 1.0:
             raise ValueError(
                 f"prompt_dropout_prob must be in [0, 1], got {self.prompt_dropout_prob}"
+            )
+        if self.router_bias_update_speed < 0.0:
+            raise ValueError(
+                f"router_bias_update_speed must be >= 0, got {self.router_bias_update_speed}"
             )
         if not self.generator.checkpoint_path and self.encoder.model_dir:
             self.generator.checkpoint_path = str(Path(self.encoder.model_dir) / "transformer")
@@ -304,6 +309,7 @@ class LingBotGRPOConfig(LingBotSFTConfig):
     guidance_scale: float = 1.0
     share_init_noise: bool = True
     sde_only_selected: bool = True
+    router_bias_update_speed: float = 0.0
 
     def __post_init__(self) -> None:
         LingBotSFTConfig.__post_init__(self)

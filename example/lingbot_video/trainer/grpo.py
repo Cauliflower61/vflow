@@ -286,6 +286,16 @@ class LingBotGRPOTrainer(GRPOTrainer):
             kl = closed_form_gaussian_kl(mean, ref_mean, std)
         return self.compute_grpo_loss(log_prob, sample.old_log_prob, advantage, kl=kl)
 
+    def _train_step(self) -> dict[str, Any]:
+        metrics = super()._train_step()
+        if self.config.generator.num_experts > 0:
+            metrics.update(
+                _unwrap_dit(self.generator).update_router_bias(
+                    self.config.router_bias_update_speed
+                )
+            )
+        return metrics
+
 
 __all__ = ["LingBotGRPOTrainer"]
 

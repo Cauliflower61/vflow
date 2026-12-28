@@ -83,9 +83,11 @@ def test_wan_nft_online_rollout(monkeypatch):
     trainer.noise_scheduler = WanNoiseScheduler(cfg.noise_scheduler)
     trainer.encoder = SimpleNamespace(vae=object(), decode_video=lambda x: x[:, :3])
     times = []
+    guidance_scales = []
 
-    def predict(x, timestep, prompt_embeds, *, neg_prompt_embeds):
+    def predict(x, timestep, prompt_embeds, *, neg_prompt_embeds, guidance_scale=None):
         times.append(timestep.item())
+        guidance_scales.append(guidance_scale)
         return torch.ones_like(x)
 
     def score(videos, prompts, *, source_fps):
@@ -100,6 +102,7 @@ def test_wan_nft_online_rollout(monkeypatch):
     # 2 candidates x (2 Euler steps + 1 re-noise old_velocity step) = 6 velocity calls.
     assert len(times) == 6
     assert times[0:2] == [1000, 750] and times[3:5] == [1000, 750]
+    assert guidance_scales == [None, None, 1.0, None, None, 1.0]
     rng = torch.Generator().manual_seed(17)
     for sample in samples:
         initial = torch.randn(batch["latent_shape"], generator=rng)

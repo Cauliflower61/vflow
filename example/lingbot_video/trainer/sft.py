@@ -130,6 +130,16 @@ class LingBotSFTTrainer(SFTTrainer):
         )
         return F.mse_loss(pred.float(), target.float())
 
+    def _train_step(self) -> dict[str, Any]:
+        metrics = super()._train_step()
+        if self.config.generator.num_experts > 0:
+            metrics.update(
+                _unwrap_dit(self.generator).update_router_bias(
+                    self.config.router_bias_update_speed
+                )
+            )
+        return metrics
+
 
 if __name__ == "__main__":
     LingBotSFTTrainer(tyro.cli(LingBotSFTConfig)).train()

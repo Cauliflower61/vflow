@@ -53,10 +53,12 @@ DEFAULT_EVAL_PROMPTS: tuple[str, ...] = (
 class LingBotInferConfig:
     model_dir: str = ""
     checkpoint_path: str = ""  # Empty = base safetensors; or pass DCP dir (e.g. step_0000600)
+    use_ema: bool = False
     output_dir: str = "outputs/lingbot_eval"
     tag: str = "base"
     prompts_file: str = ""
     prompt_field: str = "video_prompt"
+    max_prompts: int = 0
     prompts: tuple[str, ...] = DEFAULT_EVAL_PROMPTS
     negative_prompt: str = DEFAULT_NEGATIVE_PROMPT
     height: int = 480
@@ -72,6 +74,7 @@ class LingBotInferConfig:
     cp: int = 1
     skip_existing: bool = False
     reward_checkpoint_path: str = ""
+    reward_base_model_path: str = ""
     generator: LingBotModelConfig = field(default_factory=create_lingbot_30b_moe_config)
 
 
@@ -201,7 +204,9 @@ def _build_generator(
         strict_load=True,
     )
     if is_dcp:
-        ckpt_mgr.load_dcp_weights(model, weight_path, component="generator", strict=True)
+        ckpt_mgr.load_dcp_weights(
+            model, weight_path, component="generator", use_ema=cfg.use_ema, strict=True
+        )
     return model.eval()
 
 
@@ -313,6 +318,8 @@ def main(cfg: LingBotInferConfig) -> None:
             ]
     else:
         prompt_pairs = [_resolve_prompt(raw_prompt) for raw_prompt in cfg.prompts]
+    if cfg.max_prompts > 0:
+        prompt_pairs = prompt_pairs[: cfg.max_prompts]
 
     for i, (dit_prompt, reward_prompt) in enumerate(prompt_pairs):
         mp4_path = out_dir / f"sample_{i:02d}.mp4"
@@ -359,7 +366,11 @@ def main(cfg: LingBotInferConfig) -> None:
 
     if dist_mgr.is_master and cfg.reward_checkpoint_path:
         rm = VideoRewardModel(
-            LingBotRewardConfig(checkpoint_path=cfg.reward_checkpoint_path, dtype="bfloat16"),
+            LingBotRewardConfig(
+                checkpoint_path=cfg.reward_checkpoint_path,
+                base_model_path=cfg.reward_base_model_path,
+                dtype="bfloat16",
+            ),
             device=device,
         )
         results: list[dict[str, object]] = []

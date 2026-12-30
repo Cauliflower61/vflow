@@ -273,9 +273,26 @@ class CheckpointManager:
             model,
             options=StateDictOptions(ignore_frozen_params=trainable_only),
         )
-        section = "ema" if use_ema else "model"
-        selected = {f"{prefix}{key}": value for key, value in template.items()}
-        dcp.load({section: selected}, checkpoint_id=component_dir)
+        if use_ema:
+            buffer_names = {_clean_name(name) for name, _ in model.named_buffers()}
+            ema_selected = {
+                f"{prefix}{key}": value
+                for key, value in template.items()
+                if _clean_name(key) not in buffer_names
+            }
+            buf_selected = {
+                f"{prefix}{key}": value
+                for key, value in template.items()
+                if _clean_name(key) in buffer_names
+            }
+            load_dict: dict[str, dict[str, Any]] = {"ema": ema_selected}
+            if buf_selected:
+                load_dict["model"] = buf_selected
+            dcp.load(load_dict, checkpoint_id=component_dir)
+            selected = {**ema_selected, **buf_selected}
+        else:
+            selected = {f"{prefix}{key}": value for key, value in template.items()}
+            dcp.load({"model": selected}, checkpoint_id=component_dir)
         restored = {key.removeprefix(prefix): value for key, value in selected.items()}
         set_model_state_dict(
             model,

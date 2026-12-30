@@ -121,12 +121,24 @@ class ModelManager:
             model = ModuleCompiler(parallel.compilation).apply(model)
 
         # 5. Materialize & reset initialized/adapter parameters
+        materialize_device = (
+            torch.device("cpu")
+            if (parallel is not None and parallel.fsdp.enabled and parallel.fsdp.cpu_offload)
+            else self.dist_mgr.device
+        )
         if meta_init:
-            model.to_empty(device=self.dist_mgr.device)
+            model.to_empty(device=materialize_device)
             if pretrained_path is None and hasattr(model, "reset_parameters"):
                 model.reset_parameters()
         else:
-            model.to(device=self.dist_mgr.device)
+            model.to(device=materialize_device)
+
+        if materialize_device != self.dist_mgr.device:
+            # FSDP2 CPUOffloadPolicy only moves parameters on demand; buffers must live on GPU.
+            for module in model.modules():
+                for buf_name, buf in list(module._buffers.items()):
+                    if buf is not None:
+                        module._buffers[buf_name] = buf.to(device=self.dist_mgr.device)
 
         if lora_mgr is not None:
             lora_mgr.reset_parameters(model)

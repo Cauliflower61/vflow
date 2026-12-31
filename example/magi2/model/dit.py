@@ -6,10 +6,10 @@ Key design properties aligned with vflow:
   ``convert_pretrained_state_dict`` mapping ``*.moe_mlp.W_{gate_up,down}`` into
   ``*.moe_mlp.experts.W_{gate_up,down}`` so FSDP2 cleanly separates FP32 routers from BF16
   routed experts.
-- Native DTensor ``ExpertParallel`` (supports any ``ep`` dividing ``moe_num_heads * num_experts``
-  and composes with ``expert_fsdp_mesh``) and Ulysses ``ContextParallel`` (supports any ``cp``
-  dividing ``num_heads_kv``).
-- Exact pure-PyTorch attention-with-sinks fallback alongside FlashAttention for CPU/unit testing.
+- Native DTensor ``ExpertParallel`` (supports head-sharded fixed-size EP when ``ep`` divides
+  ``moe_num_heads`` and arbitrary ``ep`` dividing ``moe_num_heads * num_experts``, composing
+  cleanly with ``expert_fsdp_mesh``) and Ulysses ``ContextParallel``.
+- FlashAttention-3 / FlashAttention-2 with exact O(S) native SDPA attention-with-sinks fallback.
 """
 
 from __future__ import annotations
@@ -26,9 +26,12 @@ from core.distributed import ContextParallel, ExpertParallel
 from example.magi2.config import Magi2ModelConfig
 
 try:
-    from flash_attn import flash_attn_func as _flash_attn_func
+    from flash_attn_interface import flash_attn_func as _flash_attn_func
 except ImportError:
-    _flash_attn_func = None
+    try:
+        from flash_attn import flash_attn_func as _flash_attn_func
+    except ImportError:
+        _flash_attn_func = None
 
 VIDEO, AUDIO, TEXT = 0, 1, 2
 NUM_MODALITY = 3
@@ -40,30 +43,30 @@ NUM_MODALITY = 3
 
 
 class ForwardContext:
-    """Modality-sorted row permutation and per-modality slice lengths for one rank."""
+    """Modality-sorted token permutation and per-modality token counts for one rank."""
 
-    def __init__(self, modality: torch.Tensor, valid: int) -> None:
-        self.perm = torch.argsort(modality, stable=True)
-        self.inv_perm = torch.argsort(self.perm)
-        self.sizes = torch.bincount(modality, minlength=NUM_MODALITY).tolist()
-        self.valid = valid
+    def __init__(self, modality: torch.Tensor, valid_seq_len: int) -> None:
+        self.sort_indices = torch.argsort(modality, stable=True)
+        self.restore_indices = torch.argsort(self.sort_indices)
+        self.modality_counts = torch.bincount(modality, minlength=NUM_MODALITY).tolist()
+        self.valid_seq_len = valid_seq_len
 
 
 def rms_norm(
     x: torch.Tensor,
     weight: torch.Tensor | None,
-    sizes: list[int],
+    modality_counts: list[int],
     eps: float,
     out_dtype: torch.dtype,
 ) -> torch.Tensor:
-    """RMSNorm over the last dim with optional per-modality weights ``[E * dim]``."""
+    """RMSNorm over the last dim with optional per-modality weights ``[num_modality * dim]``."""
     normed = x.float()
     normed = normed * torch.rsqrt(normed.pow(2).mean(-1, keepdim=True) + eps)
     if weight is None:
         return normed.to(out_dtype)
     scale = weight.float().view(-1, x.shape[-1])
     if scale.shape[0] > 1:
-        repeats = torch.tensor(sizes, device=x.device, dtype=torch.int64)
+        repeats = torch.tensor(modality_counts, device=x.device, dtype=torch.int64)
         scale = scale.repeat_interleave(repeats, dim=0, output_size=x.shape[0])
         scale = scale.view(x.shape[0], *([1] * (x.dim() - 2)), x.shape[-1])
     return (normed * scale).to(out_dtype)
@@ -87,12 +90,12 @@ class RMSNorm(nn.Module):
     def reset_parameters(self) -> None:
         nn.init.ones_(self.weight)
 
-    def forward(self, x: torch.Tensor, sizes: list[int]) -> torch.Tensor:
-        return rms_norm(x, self.weight, sizes, self.eps, self.out_dtype or x.dtype)
+    def forward(self, x: torch.Tensor, modality_counts: list[int]) -> torch.Tensor:
+        return rms_norm(x, self.weight, modality_counts, self.eps, self.out_dtype or x.dtype)
 
 
 class GroupedLinear(nn.Module):
-    """Bias-free linear layer with one weight per modality ``[E * out, in]`` over sorted rows."""
+    """Bias-free linear layer with one weight per modality ``[num_modality * out, in]``."""
 
     def __init__(
         self,
@@ -112,33 +115,30 @@ class GroupedLinear(nn.Module):
     def reset_parameters(self) -> None:
         nn.init.kaiming_uniform_(self.weight, a=math.sqrt(5))
 
-    def forward(self, x: torch.Tensor, sizes: list[int] | None = None) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, modality_counts: list[int] | None = None
+    ) -> torch.Tensor:
         if x.dtype != self.weight.dtype:
             x = x.to(self.weight.dtype)
         if self.num_modality == 1:
             return F.linear(x, self.weight)
-        assert sizes is not None
-        weight = self.weight.view(self.num_modality, self.out_features, self.in_features)
-        chunks: list[torch.Tensor] = []
-        for idx, rows in enumerate(x.split(sizes)):
-            if rows.shape[0] > 0:
-                chunks.append(F.linear(rows, weight[idx]))
-        if not chunks:
-            return x.new_empty(0, self.out_features)
-        return torch.cat(chunks, dim=0)
-
-
-def swiglu7_pair(gate: torch.Tensor, linear: torch.Tensor) -> torch.Tensor:
-    """Clamped SwiGLU in FP32 matching MAGI-2."""
-    gate_fp32 = gate.float().clamp(max=7.0)
-    linear_fp32 = linear.float().clamp(-7.0, 7.0)
-    return gate_fp32 * torch.sigmoid(1.702 * gate_fp32) * (linear_fp32 + 1.0)
+        assert modality_counts is not None
+        weight_by_modality = self.weight.view(
+            self.num_modality, self.out_features, self.in_features
+        )
+        outputs: list[torch.Tensor] = []
+        for modality_id, modality_tokens in enumerate(x.split(modality_counts)):
+            if modality_tokens.shape[0] > 0:
+                outputs.append(F.linear(modality_tokens, weight_by_modality[modality_id]))
+        return torch.cat(outputs, dim=0)
 
 
 def swiglu7(x: torch.Tensor) -> torch.Tensor:
-    """Clamped SwiGLU of concatenated ``[gate | linear]`` features."""
-    gate, linear = x.chunk(2, dim=-1)
-    return swiglu7_pair(gate, linear)
+    """Clamped SwiGLU in FP32 over concatenated ``[gate | up]`` features."""
+    gate, up = x.chunk(2, dim=-1)
+    gate_fp32 = gate.float().clamp(max=7.0)
+    up_fp32 = up.float().clamp(-7.0, 7.0)
+    return gate_fp32 * torch.sigmoid(1.702 * gate_fp32) * (up_fp32 + 1.0)
 
 
 def apply_rope(
@@ -147,12 +147,22 @@ def apply_rope(
     *,
     out_dtype: torch.dtype,
 ) -> torch.Tensor:
-    """Rotate leading ``rope.shape[-1]`` features of ``x [rows, heads, head_dim]``."""
-    half = rope.shape[-1] // 2
+    """Rotate leading ``rope.shape[-1]`` features of ``x [seq_len, heads, head_dim]``."""
+    rope_half_dim = rope.shape[-1] // 2
     sin, cos = rope.float()[:, None].tensor_split(2, -1)
     x_fp32 = x.float()
-    x1, x2, rest = x_fp32[..., :half], x_fp32[..., half : 2 * half], x_fp32[..., 2 * half :]
-    return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin, rest], dim=-1).to(out_dtype)
+    x_first_half = x_fp32[..., :rope_half_dim]
+    x_second_half = x_fp32[..., rope_half_dim : 2 * rope_half_dim]
+    x_unrotated = x_fp32[..., 2 * rope_half_dim :]
+    rotated = torch.cat(
+        [
+            x_first_half * cos - x_second_half * sin,
+            x_second_half * cos + x_first_half * sin,
+            x_unrotated,
+        ],
+        dim=-1,
+    )
+    return rotated.to(out_dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -161,50 +171,52 @@ def apply_rope(
 
 
 def _attention_with_sinks_sdpa(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
     sinks: torch.Tensor,
-    valid: int,
+    valid_seq_len: int,
 ) -> torch.Tensor:
     """Native PyTorch ``scaled_dot_product_attention`` with per-head sink logits (O(S) memory)."""
-    seq_len, num_heads_q, head_dim = q.shape
-    num_heads_kv = k.shape[1]
-    if valid == 0:
-        return q.new_zeros(seq_len, num_heads_q, head_dim)
+    seq_len, num_heads_q, head_dim = query.shape
+    num_heads_kv = key.shape[1]
 
-    q_sdpa = q[:valid].transpose(0, 1).unsqueeze(0)  # [1, H, valid, D]
-    k_sdpa = torch.cat([k[:valid], k.new_zeros(1, num_heads_kv, head_dim)], dim=0)
-    k_sdpa = k_sdpa.transpose(0, 1).unsqueeze(0)  # [1, G, valid + 1, D]
-    v_sdpa = torch.cat([v[:valid], v.new_zeros(1, num_heads_kv, head_dim)], dim=0)
-    v_sdpa = v_sdpa.transpose(0, 1).unsqueeze(0)  # [1, G, valid + 1, D]
+    sdpa_query = query[:valid_seq_len].transpose(0, 1).unsqueeze(0)  # [1, H, valid, D]
+    sdpa_key = torch.cat(
+        [key[:valid_seq_len], key.new_zeros(1, num_heads_kv, head_dim)], dim=0
+    )
+    sdpa_key = sdpa_key.transpose(0, 1).unsqueeze(0)  # [1, G, valid + 1, D]
+    sdpa_value = torch.cat(
+        [value[:valid_seq_len], value.new_zeros(1, num_heads_kv, head_dim)], dim=0
+    )
+    sdpa_value = sdpa_value.transpose(0, 1).unsqueeze(0)  # [1, G, valid + 1, D]
 
     # Broadcast mask [1, H, 1, valid + 1]: 0 for valid keys, sinks for the zero-KV slot.
     attn_mask = torch.cat(
         [
-            q.new_zeros(1, num_heads_q, 1, valid),
-            sinks.to(q.dtype).view(1, num_heads_q, 1, 1),
+            query.new_zeros(1, num_heads_q, 1, valid_seq_len),
+            sinks.to(query.dtype).view(1, num_heads_q, 1, 1),
         ],
         dim=-1,
     )
     attn_out = F.scaled_dot_product_attention(
-        q_sdpa,
-        k_sdpa,
-        v_sdpa,
+        sdpa_query,
+        sdpa_key,
+        sdpa_value,
         attn_mask=attn_mask,
         enable_gqa=(num_heads_kv != num_heads_q),
     )[0].transpose(0, 1)  # [valid, H, D]
-    if valid == seq_len:
+    if valid_seq_len == seq_len:
         return attn_out
     return torch.cat(
-        [attn_out, attn_out.new_zeros(seq_len - valid, num_heads_q, head_dim)], dim=0
+        [attn_out, attn_out.new_zeros(seq_len - valid_seq_len, num_heads_q, head_dim)], dim=0
     )
 
 
 def attention_with_sinks(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
     sinks: torch.Tensor,
     valid: int,
     *,
@@ -213,25 +225,28 @@ def attention_with_sinks(
     """Softmax attention over the first ``valid`` rows with per-head sink logits."""
     use_flash = (
         backend == "flash"
-        or (backend == "auto" and _flash_attn_func is not None and q.is_cuda)
+        or (backend == "auto" and _flash_attn_func is not None and query.is_cuda)
     )
     if use_flash:
         if _flash_attn_func is None:
             raise RuntimeError("flash_attn is required when attention_backend='flash'")
-        seq_len, num_heads_q, head_dim = q.shape
-        out, lse, _ = _flash_attn_func(
-            q[None, :valid],
-            k[None, :valid],
-            v[None, :valid],
+        seq_len, num_heads_q, head_dim = query.shape
+        flash_out = _flash_attn_func(
+            query[None, :valid],
+            key[None, :valid],
+            value[None, :valid],
             softmax_scale=head_dim**-0.5,
             return_attn_probs=True,
         )
-        weight = torch.sigmoid(lse[0].transpose(0, 1) - sinks.float())
-        out = (out[0].float() * weight[..., None]).to(q.dtype)
+        attn_out, logsumexp = flash_out[0], flash_out[1]
+        sink_scale = torch.sigmoid(logsumexp[0].transpose(0, 1) - sinks.float())
+        attn_out = (attn_out[0].float() * sink_scale[..., None]).to(query.dtype)
         if valid == seq_len:
-            return out
-        return torch.cat([out, out.new_zeros(seq_len - valid, num_heads_q, head_dim)], dim=0)
-    return _attention_with_sinks_sdpa(q, k, v, sinks, valid)
+            return attn_out
+        return torch.cat(
+            [attn_out, attn_out.new_zeros(seq_len - valid, num_heads_q, head_dim)], dim=0
+        )
+    return _attention_with_sinks_sdpa(query, key, value, sinks, valid)
 
 
 class Magi2Attention(nn.Module):
@@ -239,7 +254,7 @@ class Magi2Attention(nn.Module):
 
     def __init__(self, config: Magi2ModelConfig, num_modality: int) -> None:
         super().__init__()
-        hidden = config.hidden_size
+        hidden_size = config.hidden_size
         head_dim = config.head_dim
         self.num_heads_q = config.num_heads_q
         self.num_heads_kv = config.num_heads_kv
@@ -249,10 +264,12 @@ class Magi2Attention(nn.Module):
         self.attention_backend = config.attention_backend
         self._cp: ContextParallel | None = None
 
-        self.pre_norm = RMSNorm(hidden, num_modality)
-        self.linear_g = GroupedLinear(hidden, self.num_heads_q, num_modality, dtype=torch.float32)
-        self.linear_qkv = GroupedLinear(hidden, self.q_size + 2 * self.kv_size, num_modality)
-        self.linear_proj = GroupedLinear(self.q_size, hidden, num_modality)
+        self.pre_norm = RMSNorm(hidden_size, num_modality)
+        self.linear_g = GroupedLinear(
+            hidden_size, self.num_heads_q, num_modality, dtype=torch.float32
+        )
+        self.linear_qkv = GroupedLinear(hidden_size, self.q_size + 2 * self.kv_size, num_modality)
+        self.linear_proj = GroupedLinear(self.q_size, hidden_size, num_modality)
         self.sinks = nn.Parameter(torch.zeros(self.num_heads_q, dtype=torch.float32))
         self.q_norm = RMSNorm(head_dim, num_modality, out_dtype=torch.float32)
         self.k_norm = RMSNorm(head_dim, num_modality, out_dtype=torch.float32)
@@ -274,52 +291,56 @@ class Magi2Attention(nn.Module):
         self._cp = cp
 
     def forward(self, x: torch.Tensor, rope: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
-        rows = x.shape[0]
+        seq_len = x.shape[0]
         num_heads_q, num_heads_kv, head_dim = self.num_heads_q, self.num_heads_kv, self.head_dim
 
-        normed = self.pre_norm(x, ctx.sizes)
-        gate_logits = self.linear_g(normed.float(), ctx.sizes)
-        q, k, v = self.linear_qkv(normed, ctx.sizes).split(
+        normed = self.pre_norm(x, ctx.modality_counts)
+        out_gate_logits = self.linear_g(normed.float(), ctx.modality_counts)
+        query, key, value = self.linear_qkv(normed, ctx.modality_counts).split(
             [self.q_size, self.kv_size, self.kv_size], dim=1
         )
-        attn_dtype = v.dtype
+        attn_dtype = value.dtype
 
         # Norms run in modality-sorted order; RoPE and attention run in sequence order.
-        q = apply_rope(
-            self.q_norm(q.reshape(rows, num_heads_q, head_dim), ctx.sizes)[ctx.inv_perm],
+        query = apply_rope(
+            self.q_norm(query.reshape(seq_len, num_heads_q, head_dim), ctx.modality_counts)[
+                ctx.restore_indices
+            ],
             rope,
             out_dtype=attn_dtype,
         )
-        k = apply_rope(
-            self.k_norm(k.reshape(rows, num_heads_kv, head_dim), ctx.sizes)[ctx.inv_perm],
+        key = apply_rope(
+            self.k_norm(key.reshape(seq_len, num_heads_kv, head_dim), ctx.modality_counts)[
+                ctx.restore_indices
+            ],
             rope,
             out_dtype=attn_dtype,
         )
-        v = v.reshape(rows, num_heads_kv, head_dim)[ctx.inv_perm]
+        value = value.reshape(seq_len, num_heads_kv, head_dim)[ctx.restore_indices]
 
         sinks = self.sinks
         if self._cp is not None and self._cp.enabled:
             assert self._cp.mesh is not None
-            q = self._cp.seq_all_to_all(q, scatter_dim=1, gather_dim=0)
-            k = self._cp.seq_all_to_all(k, scatter_dim=1, gather_dim=0)
-            v = self._cp.seq_all_to_all(v, scatter_dim=1, gather_dim=0)
+            query = self._cp.seq_all_to_all(query, scatter_dim=1, gather_dim=0)
+            key = self._cp.seq_all_to_all(key, scatter_dim=1, gather_dim=0)
+            value = self._cp.seq_all_to_all(value, scatter_dim=1, gather_dim=0)
             sinks = sinks.chunk(self._cp.size, dim=-1)[self._cp.mesh.get_local_rank()]
-            out = attention_with_sinks(
-                q, k, v, sinks, ctx.valid, backend=self.attention_backend
+            attn_out = attention_with_sinks(
+                query, key, value, sinks, ctx.valid_seq_len, backend=self.attention_backend
             )
-            out = self._cp.seq_all_to_all(out, scatter_dim=0, gather_dim=1)
+            attn_out = self._cp.seq_all_to_all(attn_out, scatter_dim=0, gather_dim=1)
         else:
-            out = attention_with_sinks(
-                q, k, v, sinks, ctx.valid, backend=self.attention_backend
+            attn_out = attention_with_sinks(
+                query, key, value, sinks, ctx.valid_seq_len, backend=self.attention_backend
             )
 
-        gate = torch.sigmoid(gate_logits).view(rows, num_heads_q)
-        out = (
-            (out[ctx.perm].float() * gate.float()[..., None])
+        out_gate = torch.sigmoid(out_gate_logits).view(seq_len, num_heads_q)
+        gated_out = (
+            (attn_out[ctx.sort_indices].float() * out_gate.float()[..., None])
             .flatten(1)
             .to(self.linear_proj.weight.dtype)
         )
-        return self.linear_proj(out, ctx.sizes)
+        return self.linear_proj(gated_out, ctx.modality_counts)
 
 
 # ---------------------------------------------------------------------------
@@ -330,11 +351,11 @@ class Magi2Attention(nn.Module):
 class Magi2DenseMLP(nn.Module):
     """Per-modality dense SwiGLU7 MLP used in the first and last layers."""
 
-    def __init__(self, hidden: int, intermediate: int, num_modality: int) -> None:
+    def __init__(self, hidden_size: int, intermediate_size: int, num_modality: int) -> None:
         super().__init__()
-        self.pre_norm = RMSNorm(hidden, num_modality)
-        self.gate_up_proj = GroupedLinear(hidden, 2 * intermediate, num_modality)
-        self.down_proj = GroupedLinear(intermediate, hidden, num_modality)
+        self.pre_norm = RMSNorm(hidden_size, num_modality)
+        self.gate_up_proj = GroupedLinear(hidden_size, 2 * intermediate_size, num_modality)
+        self.down_proj = GroupedLinear(intermediate_size, hidden_size, num_modality)
 
     def reset_parameters(self) -> None:
         self.pre_norm.reset_parameters()
@@ -342,9 +363,11 @@ class Magi2DenseMLP(nn.Module):
         self.down_proj.reset_parameters()
 
     def forward(self, x: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
-        normed = self.pre_norm(x, ctx.sizes)
-        hidden = swiglu7(self.gate_up_proj(normed, ctx.sizes)).to(self.down_proj.weight.dtype)
-        return self.down_proj(hidden, ctx.sizes)
+        normed = self.pre_norm(x, ctx.modality_counts)
+        hidden = swiglu7(self.gate_up_proj(normed, ctx.modality_counts)).to(
+            self.down_proj.weight.dtype
+        )
+        return self.down_proj(hidden, ctx.modality_counts)
 
 
 class MultiHeadRouter(nn.Module):
@@ -354,7 +377,7 @@ class MultiHeadRouter(nn.Module):
         self,
         num_heads: int,
         num_experts: int,
-        d_head: int,
+        head_dim: int,
         top_k: int,
         route_scale: float,
     ) -> None:
@@ -362,10 +385,12 @@ class MultiHeadRouter(nn.Module):
         self.num_heads = num_heads
         self.num_experts = num_experts
         self.total_experts = num_heads * num_experts
-        self.d_head = d_head
+        self.head_dim = head_dim
         self.top_k = top_k
         self.route_scale = route_scale
-        self.weight = nn.Parameter(torch.empty(self.total_experts, d_head, dtype=torch.float32))
+        self.weight = nn.Parameter(
+            torch.empty(self.total_experts, head_dim, dtype=torch.float32)
+        )
         self.register_buffer(
             "expert_bias", torch.zeros(self.total_experts, dtype=torch.float32), persistent=True
         )
@@ -396,31 +421,52 @@ class MultiHeadRouter(nn.Module):
         self._expert_load = None
         return load.to(device=device, dtype=torch.float32)
 
-    def forward(self, heads: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Route ``heads [S, H, d_head]`` -> ``(probs [H, S, top_k], local_ids [H, S, top_k])``."""
+    def forward(
+        self,
+        heads: torch.Tensor,
+        *,
+        head_range: tuple[int, int] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Route ``heads [S, H', D]`` -> ``(topk_weights, topk_expert_ids)`` of ``[H', S, k]``."""
         with torch.amp.autocast(heads.device.type, enabled=False):
-            gate = self.weight.float().view(self.num_heads, self.num_experts, self.d_head)
-            scores = torch.sigmoid(torch.einsum("shd,hed->hse", heads.float(), gate))
-            bias = self.expert_bias.to(device=scores.device, dtype=torch.float32)
-            biased = scores + bias.view(self.num_heads, 1, self.num_experts)
-            local_ids = biased.topk(self.top_k, dim=-1).indices
-            probs = (
-                F.normalize(scores.gather(-1, local_ids), p=1, dim=-1, eps=1e-12)
+            if head_range is None:
+                head_start, head_end = 0, self.num_heads
+            else:
+                head_start, head_end = head_range
+            num_local_heads = head_end - head_start
+            expert_start = head_start * self.num_experts
+            expert_end = head_end * self.num_experts
+
+            router_weight = self.weight[expert_start:expert_end].float().view(
+                num_local_heads, self.num_experts, self.head_dim
+            )
+            router_scores = torch.sigmoid(
+                torch.einsum("shd,hed->hse", heads.float(), router_weight)
+            )
+            bias = self.expert_bias[expert_start:expert_end].to(
+                device=router_scores.device, dtype=torch.float32
+            )
+            biased_scores = router_scores + bias.view(num_local_heads, 1, self.num_experts)
+            topk_expert_ids = biased_scores.topk(self.top_k, dim=-1).indices
+            topk_weights = (
+                F.normalize(router_scores.gather(-1, topk_expert_ids), p=1, dim=-1, eps=1e-12)
                 * self.route_scale
             )
-        return probs, local_ids
+        return topk_weights, topk_expert_ids
 
 
 class MultiHeadGroupedExperts(nn.Module):
     """Stacked 3D SwiGLU7 experts (``W_gate_up``, ``W_down``) shardable on ``ep_mesh``."""
 
-    def __init__(self, total_experts: int, d_head: int, d_expert: int) -> None:
+    _GROUPED_MM_CHUNK = 512
+
+    def __init__(self, total_experts: int, head_dim: int, expert_dim: int) -> None:
         super().__init__()
         self.total_experts = total_experts
-        self.d_head = d_head
-        self.d_expert = d_expert
-        self.W_gate_up = nn.Parameter(torch.empty(total_experts, 2 * d_expert, d_head))
-        self.W_down = nn.Parameter(torch.empty(total_experts, d_head, d_expert))
+        self.head_dim = head_dim
+        self.expert_dim = expert_dim
+        self.W_gate_up = nn.Parameter(torch.empty(total_experts, 2 * expert_dim, head_dim))
+        self.W_down = nn.Parameter(torch.empty(total_experts, head_dim, expert_dim))
 
     def reset_parameters(self) -> None:
         for param in (self.W_gate_up, self.W_down):
@@ -428,77 +474,90 @@ class MultiHeadGroupedExperts(nn.Module):
             nn.init.kaiming_uniform_(target, a=math.sqrt(5))
 
     def _local_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
-        w_gate_up = (
+        gate_up_weight = (
             self.W_gate_up.to_local() if isinstance(self.W_gate_up, DTensor) else self.W_gate_up
         )
-        w_down = self.W_down.to_local() if isinstance(self.W_down, DTensor) else self.W_down
-        return w_gate_up, w_down
+        down_weight = self.W_down.to_local() if isinstance(self.W_down, DTensor) else self.W_down
+        return gate_up_weight, down_weight
 
-    def forward(self, tokens: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
-        w_gate_up, w_down = self._local_weights()
-        count_list = counts.tolist()
-        if sum(count_list) == 0:
-            zero_anchor = (
-                w_gate_up.reshape(-1)[:1].sum() + w_down.reshape(-1)[:1].sum()
-            ).to(tokens.dtype) * 0.0
-            return tokens * 0.0 + zero_anchor
+    def forward(self, tokens: torch.Tensor, tokens_per_expert: torch.Tensor) -> torch.Tensor:
+        """Compute routed SwiGLU7 experts via ``torch._grouped_mm`` (chunked <=512 groups)."""
+        gate_up_weight, down_weight = self._local_weights()
+        num_local_experts = gate_up_weight.shape[0]
+        all_offsets = tokens_per_expert.cumsum(0)
+        if num_local_experts <= self._GROUPED_MM_CHUNK:
+            gate_up_w = (
+                gate_up_weight
+                if gate_up_weight.dtype == tokens.dtype
+                else gate_up_weight.to(tokens.dtype)
+            )
+            down_w = (
+                down_weight if down_weight.dtype == tokens.dtype else down_weight.to(tokens.dtype)
+            )
+            expert_offsets = all_offsets.to(torch.int32)
+            gate_up_out = torch._grouped_mm(tokens, gate_up_w.transpose(1, 2), offs=expert_offsets)
+            hidden = swiglu7(gate_up_out).to(tokens.dtype)
+            return torch._grouped_mm(hidden, down_w.transpose(1, 2), offs=expert_offsets)
 
-        d_expert = self.d_expert
-        splits = torch.split(tokens, count_list, dim=0)
+        chunk_starts = list(range(0, num_local_experts, self._GROUPED_MM_CHUNK))
+        chunk_ends = [min(s + self._GROUPED_MM_CHUNK, num_local_experts) for s in chunk_starts]
+        tok_ends = all_offsets[[e - 1 for e in chunk_ends]].tolist()
+        tok_starts = [0, *tok_ends[:-1]]
+
         outputs: list[torch.Tensor] = []
-        for idx, expert_tokens in enumerate(splits):
-            if expert_tokens.numel() == 0:
+        for chunk_start, chunk_end, tok_start, tok_end in zip(
+            chunk_starts, chunk_ends, tok_starts, tok_ends, strict=True
+        ):
+            if tok_start == tok_end:
                 continue
-            w_gu_i = (
-                w_gate_up[idx]
-                if w_gate_up.dtype == expert_tokens.dtype
-                else w_gate_up[idx].to(expert_tokens.dtype)
+            chunk_tokens = tokens[tok_start:tok_end]
+            gate_up_w = (
+                gate_up_weight[chunk_start:chunk_end]
+                if gate_up_weight.dtype == tokens.dtype
+                else gate_up_weight[chunk_start:chunk_end].to(tokens.dtype)
             )
-            w_down_i = (
-                w_down[idx]
-                if w_down.dtype == expert_tokens.dtype
-                else w_down[idx].to(expert_tokens.dtype)
+            down_w = (
+                down_weight[chunk_start:chunk_end]
+                if down_weight.dtype == tokens.dtype
+                else down_weight[chunk_start:chunk_end].to(tokens.dtype)
             )
-            gate = expert_tokens @ w_gu_i[:d_expert].transpose(-2, -1)
-            up = expert_tokens @ w_gu_i[d_expert:].transpose(-2, -1)
-            hidden = swiglu7_pair(gate, up).to(expert_tokens.dtype)
-            outputs.append(hidden @ w_down_i.transpose(-2, -1))
+            expert_offsets = (all_offsets[chunk_start:chunk_end] - tok_start).to(torch.int32)
+            gate_up_out = torch._grouped_mm(
+                chunk_tokens, gate_up_w.transpose(1, 2), offs=expert_offsets
+            )
+            hidden = swiglu7(gate_up_out).to(tokens.dtype)
+            outputs.append(torch._grouped_mm(hidden, down_w.transpose(1, 2), offs=expert_offsets))
         return torch.cat(outputs, dim=0)
 
 
 class MultiHeadMoE(nn.Module):
-    """Multi-Head Sparse MoE with native ``ExpertParallel`` all-to-all dispatch.
+    """Multi-Head Sparse MoE with head-sharded fixed-size ``ExpertParallel``."""
 
-    Each head ``h`` selects ``top_k`` of its own ``num_experts`` experts; flattening to global
-    expert IDs ``h * num_experts + e`` enables arbitrary ``ep`` dividing
-    ``num_heads * num_experts`` (including ``ep != cp`` and ``EDP > 1`` with ``expert_fsdp_mesh``).
-    """
-
-    def __init__(self, hidden: int, config: Magi2ModelConfig) -> None:
+    def __init__(self, hidden_size: int, config: Magi2ModelConfig) -> None:
         super().__init__()
-        if hidden % config.moe_num_heads != 0:
+        if hidden_size % config.moe_num_heads != 0:
             raise ValueError(
-                f"MoE hidden {hidden} does not split into {config.moe_num_heads} heads"
+                f"MoE hidden {hidden_size} does not split into {config.moe_num_heads} heads"
             )
         self.num_heads = config.moe_num_heads
         self.num_experts = config.num_experts
         self.total_experts = self.num_heads * self.num_experts
         self.top_k = config.top_k
-        self.d_head = hidden // self.num_heads
-        self.d_expert = config.expert_intermediate_size
+        self.head_dim = hidden_size // self.num_heads
+        self.expert_dim = config.expert_intermediate_size
         self._ep: ExpertParallel | None = None
 
         self.router = MultiHeadRouter(
             num_heads=self.num_heads,
             num_experts=self.num_experts,
-            d_head=self.d_head,
+            head_dim=self.head_dim,
             top_k=self.top_k,
             route_scale=config.route_scale,
         )
         self.experts = MultiHeadGroupedExperts(
             total_experts=self.total_experts,
-            d_head=self.d_head,
-            d_expert=self.d_expert,
+            head_dim=self.head_dim,
+            expert_dim=self.expert_dim,
         )
 
     def reset_parameters(self) -> None:
@@ -506,7 +565,11 @@ class MultiHeadMoE(nn.Module):
         self.experts.reset_parameters()
 
     def set_expert_parallel(self, ep: ExpertParallel) -> None:
-        """Shard 3D expert weights along ``expert_dim=0`` across ``ep_mesh``."""
+        """Shard 3D expert weights along ``expert_dim=0`` across ``ep_mesh`` (by MoE heads)."""
+        if ep.enabled and self.num_heads % ep.size != 0:
+            raise ValueError(
+                f"moe_num_heads ({self.num_heads}) must be divisible by ep ({ep.size})"
+            )
         self._ep = ep
         if not ep.enabled:
             return
@@ -519,80 +582,91 @@ class MultiHeadMoE(nn.Module):
             )
             setattr(self.experts, attr, sharded)
 
-    def _run_ep_experts(
-        self,
-        permuted_tokens: torch.Tensor,
-        global_counts: torch.Tensor,
-    ) -> torch.Tensor:
-        assert self._ep is not None and self._ep.mesh is not None
-        ep_size = self._ep.size
-        local_num_experts = self.total_experts // ep_size
-
-        counts_per_rank = global_counts.view(ep_size, local_num_experts)
-        with torch.no_grad():
-            recv_counts = self._ep.all_to_all_equal(counts_per_rank)
-
-        input_splits = counts_per_rank.sum(dim=1).tolist()
-        output_splits = recv_counts.sum(dim=1).tolist()
-
-        dispatched = self._ep.all_to_all_varlen(
-            permuted_tokens,
-            output_splits=output_splits,
-            input_splits=input_splits,
-        )
-
-        expert_ids_per_chunk = [
-            torch.repeat_interleave(
-                torch.arange(local_num_experts, device=permuted_tokens.device, dtype=torch.int64),
-                recv_counts[src_rank],
-            )
-            for src_rank in range(ep_size)
-        ]
-        recv_expert_ids = torch.cat(expert_ids_per_chunk, dim=0)
-        local_order = torch.argsort(recv_expert_ids, stable=True)
-        local_counts = recv_counts.sum(dim=0)
-
-        local_out = self.experts(dispatched[local_order], local_counts)
-
-        unsorted_local = torch.empty_like(local_out)
-        unsorted_local[local_order] = local_out
-        return self._ep.all_to_all_varlen(
-            unsorted_local,
-            output_splits=input_splits,
-            input_splits=output_splits,
-        )
-
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         seq_len = x.shape[0]
-        heads = x.view(seq_len, self.num_heads, self.d_head)
-        probs, local_ids = self.router(heads)  # [H, S, top_k]
+        heads = x.view(seq_len, self.num_heads, self.head_dim)
+        ep_enabled = self._ep is not None and self._ep.enabled
+        ep_size = self._ep.size if ep_enabled else 1
+        ep_rank = self._ep.mesh.get_local_rank() if (ep_enabled and self._ep.mesh) else 0
+        num_local_heads = self.num_heads // ep_size
+        head_start = ep_rank * num_local_heads
+        head_end = head_start + num_local_heads
+        num_local_experts = num_local_heads * self.num_experts
 
+        # 1. Fixed-size seq -> head all-to-all across ep_mesh (no-op when ep == 1)
+        if ep_enabled:
+            assert self._ep is not None
+            heads_for_ep = (
+                heads.view(seq_len, ep_size, num_local_heads, self.head_dim)
+                .transpose(0, 1)
+                .contiguous()
+            )
+            local_head_tokens = self._ep.all_to_all_equal(heads_for_ep).reshape(
+                ep_size * seq_len, num_local_heads, self.head_dim
+            )
+        else:
+            local_head_tokens = heads
+
+        # 2. Local routing for only this rank's heads
+        topk_weights, topk_local_expert_ids = self.router(
+            local_head_tokens, head_range=(head_start, head_end)
+        )  # [num_local_heads, ep*S, top_k]
+
+        # 3. Purely local grouped-GEMM expert computation (zero cross-rank token dispatch)
         head_offsets = (
-            torch.arange(self.num_heads, device=x.device, dtype=local_ids.dtype)
+            torch.arange(
+                num_local_heads, device=x.device, dtype=topk_local_expert_ids.dtype
+            )
             * self.num_experts
         )[:, None, None]
-        global_ids = (local_ids + head_offsets).transpose(0, 1).reshape(-1)  # [S * H * top_k]
-        flat_probs = probs.transpose(0, 1).reshape(-1)  # [S * H * top_k]
-
-        order = torch.argsort(global_ids, stable=True)
-        head_token_indices = order // self.top_k
-        sorted_weights = flat_probs[order]
-        global_counts = torch.bincount(global_ids, minlength=self.total_experts)
-        self.router.record_load(global_counts)
-
-        flat_heads = heads.reshape(seq_len * self.num_heads, self.d_head)
-        permuted_tokens = flat_heads.index_select(0, head_token_indices)
-
-        if self._ep is not None and self._ep.enabled:
-            expert_out = self._run_ep_experts(permuted_tokens, global_counts)
-        else:
-            expert_out = self.experts(permuted_tokens, global_counts)
-
-        out = torch.zeros(
-            seq_len * self.num_heads, self.d_head, dtype=torch.float32, device=x.device
+        flat_local_expert_ids = (
+            (topk_local_expert_ids + head_offsets).transpose(0, 1).reshape(-1)
         )
-        out.index_add_(0, head_token_indices, expert_out.float() * sorted_weights[:, None])
-        return out.view(seq_len, self.num_heads * self.d_head).to(x.dtype)
+        flat_topk_weights = topk_weights.transpose(0, 1).reshape(-1)
+
+        sort_by_expert = torch.argsort(flat_local_expert_ids, stable=True)
+        source_token_indices = sort_by_expert // self.top_k
+        sorted_topk_weights = flat_topk_weights[sort_by_expert]
+        tokens_per_local_expert = torch.bincount(
+            flat_local_expert_ids, minlength=num_local_experts
+        )
+
+        if self.router.training and torch.is_grad_enabled():
+            if ep_enabled:
+                global_load = torch.zeros(
+                    self.total_experts, device=x.device, dtype=tokens_per_local_expert.dtype
+                )
+                global_load[head_start * self.num_experts : head_end * self.num_experts] = (
+                    tokens_per_local_expert
+                )
+                self.router.record_load(global_load)
+            else:
+                self.router.record_load(tokens_per_local_expert)
+
+        flat_local_head_tokens = local_head_tokens.reshape(
+            ep_size * seq_len * num_local_heads, self.head_dim
+        )
+        sorted_tokens = flat_local_head_tokens.index_select(0, source_token_indices)
+        expert_out = self.experts(sorted_tokens, tokens_per_local_expert)
+
+        local_out = torch.zeros(
+            ep_size * seq_len * num_local_heads,
+            self.head_dim,
+            dtype=torch.float32,
+            device=x.device,
+        )
+        local_out.index_add_(
+            0, source_token_indices, expert_out.float() * sorted_topk_weights[:, None]
+        )
+
+        # 4. Fixed-size head -> seq all-to-all back across ep_mesh (no-op when ep == 1)
+        if ep_enabled:
+            assert self._ep is not None
+            restored_heads = self._ep.all_to_all_equal(
+                local_out.to(x.dtype).view(ep_size, seq_len, num_local_heads, self.head_dim)
+            )
+            return restored_heads.transpose(0, 1).reshape(seq_len, self.num_heads * self.head_dim)
+        return local_out.view(seq_len, self.num_heads * self.head_dim).to(x.dtype)
 
 
 class Magi2MoELayer(nn.Module):
@@ -600,19 +674,19 @@ class Magi2MoELayer(nn.Module):
 
     def __init__(self, config: Magi2ModelConfig) -> None:
         super().__init__()
-        hidden = config.hidden_size
-        mid = config.split_merge_intermediate_size or hidden
-        shared = config.shared_expert_intermediate_size
-        specific = config.modality_specific_expert_intermediate_size
+        hidden_size = config.hidden_size
+        moe_hidden_size = config.split_merge_intermediate_size or hidden_size
+        shared_dim = config.shared_expert_intermediate_size
+        modality_dim = config.modality_specific_expert_intermediate_size
 
-        self.pre_norm = RMSNorm(hidden, NUM_MODALITY)
-        self.split_linear = GroupedLinear(hidden, mid)
-        self.merge_linear = GroupedLinear(mid, hidden)
-        self.moe_mlp = MultiHeadMoE(mid, config)
-        self.shared_gate_up_proj = GroupedLinear(hidden, 2 * shared)
-        self.shared_down_proj = GroupedLinear(shared, hidden)
-        self.modality_gate_up_proj = GroupedLinear(hidden, 2 * specific, NUM_MODALITY)
-        self.modality_down_proj = GroupedLinear(specific, hidden, NUM_MODALITY)
+        self.pre_norm = RMSNorm(hidden_size, NUM_MODALITY)
+        self.split_linear = GroupedLinear(hidden_size, moe_hidden_size)
+        self.merge_linear = GroupedLinear(moe_hidden_size, hidden_size)
+        self.moe_mlp = MultiHeadMoE(moe_hidden_size, config)
+        self.shared_gate_up_proj = GroupedLinear(hidden_size, 2 * shared_dim)
+        self.shared_down_proj = GroupedLinear(shared_dim, hidden_size)
+        self.modality_gate_up_proj = GroupedLinear(hidden_size, 2 * modality_dim, NUM_MODALITY)
+        self.modality_down_proj = GroupedLinear(modality_dim, hidden_size, NUM_MODALITY)
 
     def reset_parameters(self) -> None:
         self.pre_norm.reset_parameters()
@@ -625,17 +699,17 @@ class Magi2MoELayer(nn.Module):
         self.modality_down_proj.reset_parameters()
 
     def forward(self, x: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
-        normed = self.pre_norm(x, ctx.sizes)
-        routed = self.merge_linear(self.moe_mlp(self.split_linear(normed)))
+        normed = self.pre_norm(x, ctx.modality_counts)
+        routed_out = self.merge_linear(self.moe_mlp(self.split_linear(normed)))
         shared_hidden = swiglu7(self.shared_gate_up_proj(normed)).to(
             self.shared_down_proj.weight.dtype
         )
-        shared = self.shared_down_proj(shared_hidden)
-        specific_hidden = swiglu7(self.modality_gate_up_proj(normed, ctx.sizes)).to(
+        shared_out = self.shared_down_proj(shared_hidden)
+        modality_hidden = swiglu7(self.modality_gate_up_proj(normed, ctx.modality_counts)).to(
             self.modality_down_proj.weight.dtype
         )
-        specific = self.modality_down_proj(specific_hidden, ctx.sizes)
-        return routed + (shared + specific)
+        modality_out = self.modality_down_proj(modality_hidden, ctx.modality_counts)
+        return routed_out + (shared_out + modality_out)
 
 
 # ---------------------------------------------------------------------------
@@ -649,12 +723,12 @@ class HyperConnection(nn.Module):
     SINKHORN_ITERS = 20
     EPS = 1e-12
 
-    def __init__(self, num_stream: int, hidden_size: int, num_modality: int) -> None:
+    def __init__(self, num_streams: int, hidden_size: int, num_modality: int) -> None:
         super().__init__()
-        self.n = num_stream
-        out_dim = 2 * num_stream + num_stream * num_stream
+        self.num_streams = num_streams
+        out_dim = 2 * num_streams + num_streams * num_streams
         self.proj = GroupedLinear(
-            num_stream * hidden_size, out_dim, num_modality, dtype=torch.float32
+            num_streams * hidden_size, out_dim, num_modality, dtype=torch.float32
         )
         self.bias = nn.Parameter(torch.zeros(out_dim, dtype=torch.float32))
 
@@ -669,22 +743,25 @@ class HyperConnection(nn.Module):
         *,
         out_dtype: torch.dtype,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Mix ``streams [T, n, c]`` into ``(h_post [T, n], h_res [T, n, n], branch_in [T, c])``."""
-        seq_len, num_stream = streams.shape[0], self.n
+        """Mix ``streams [T, N, C]`` into ``(h_post, h_res, branch_input)``."""
+        seq_len, num_streams = streams.shape[0], self.num_streams
         with torch.amp.autocast(streams.device.type, enabled=False):
             normed = rms_norm(streams.flatten(1), None, [], 1e-6, torch.float32)
-            logits = self.proj(normed, ctx.sizes) + self.bias.float()
+            logits = self.proj(normed, ctx.modality_counts) + self.bias.float()
             pre_logits, post_logits, res_logits = logits.split(
-                [num_stream, num_stream, num_stream * num_stream], dim=-1
+                [num_streams, num_streams, num_streams * num_streams], dim=-1
             )
-            mix = torch.softmax(res_logits.view(seq_len, num_stream, num_stream), dim=-1) + self.EPS
+            h_res = (
+                torch.softmax(res_logits.view(seq_len, num_streams, num_streams), dim=-1)
+                + self.EPS
+            )
             for _ in range(self.SINKHORN_ITERS):
-                mix = mix / (mix.sum(dim=-2, keepdim=True) + self.EPS)
-                mix = mix / (mix.sum(dim=-1, keepdim=True) + self.EPS)
-            pre_weights = torch.sigmoid(pre_logits).to(out_dtype).float()
-            mixed = torch.einsum("tn,tnc->tc", pre_weights, streams.float())
+                h_res = h_res / (h_res.sum(dim=-2, keepdim=True) + self.EPS)
+                h_res = h_res / (h_res.sum(dim=-1, keepdim=True) + self.EPS)
+            h_pre = torch.sigmoid(pre_logits).to(out_dtype).float()
+            branch_input = torch.einsum("tn,tnc->tc", h_pre, streams.float())
             h_post = (2.0 * torch.sigmoid(post_logits)).to(out_dtype)
-            return h_post, mix.to(out_dtype), mixed.to(out_dtype)
+            return h_post, h_res.to(out_dtype), branch_input.to(out_dtype)
 
     @staticmethod
     def post(
@@ -693,9 +770,9 @@ class HyperConnection(nn.Module):
         h_post: torch.Tensor,
         h_res: torch.Tensor,
     ) -> torch.Tensor:
-        spread = torch.einsum("tn,tc->tnc", h_post.float(), branch_out.float())
-        mixed = torch.einsum("tij,tjc->tic", h_res.float(), streams.float())
-        return (mixed + spread).to(streams.dtype)
+        branch_spread = torch.einsum("tn,tc->tnc", h_post.float(), branch_out.float())
+        residual_mixed = torch.einsum("tij,tjc->tic", h_res.float(), streams.float())
+        return (residual_mixed + branch_spread).to(streams.dtype)
 
 
 class Magi2TransformerLayer(nn.Module):
@@ -704,14 +781,14 @@ class Magi2TransformerLayer(nn.Module):
     def __init__(self, config: Magi2ModelConfig, layer_idx: int) -> None:
         super().__init__()
         num_modality = NUM_MODALITY if config.is_mm_layer(layer_idx) else 1
-        self.n = config.num_stream
+        self.num_streams = config.num_stream
         self.attention = Magi2Attention(config, num_modality)
         if config.is_moe_layer(layer_idx):
             self.mlp: nn.Module = Magi2MoELayer(config)
         else:
             self.mlp = Magi2DenseMLP(config.hidden_size, config.intermediate_size, num_modality)
-        self.mhc_attn = HyperConnection(self.n, config.hidden_size, num_modality)
-        self.mhc_mlp = HyperConnection(self.n, config.hidden_size, num_modality)
+        self.mhc_attn = HyperConnection(self.num_streams, config.hidden_size, num_modality)
+        self.mhc_mlp = HyperConnection(self.num_streams, config.hidden_size, num_modality)
 
     def reset_parameters(self) -> None:
         self.attention.reset_parameters()
@@ -721,13 +798,15 @@ class Magi2TransformerLayer(nn.Module):
 
     def forward(self, x: torch.Tensor, rope: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
         stream_dtype = x.dtype
-        streams = x.view(x.shape[0], self.n, -1)
+        streams = x.view(x.shape[0], self.num_streams, -1)
         h_post, h_res, attn_in = self.mhc_attn(streams, ctx, out_dtype=stream_dtype)
         streams = HyperConnection.post(
             streams, self.attention(attn_in, rope, ctx), h_post, h_res
         )
         h_post, h_res, mlp_in = self.mhc_mlp(streams, ctx, out_dtype=stream_dtype)
-        streams = HyperConnection.post(streams, self.mlp(mlp_in, ctx), h_post, h_res)
+        streams = HyperConnection.post(
+            streams, self.mlp(mlp_in, ctx), h_post, h_res
+        )
         return streams.reshape(x.shape[0], -1)
 
 
@@ -752,19 +831,21 @@ class FourierRope(nn.Module):
 
     def forward(self, coords: torch.Tensor) -> torch.Tensor:
         bands = _freq_bands(self.num_bands, device=coords.device)
-        first = 1 if self.multimodal else 0
-        thw = coords[:, first : first + 3].float()
-        sizes = coords[:, first + 3 : first + 6].float()
-        refs = coords[:, first + 6 : first + 9].float()
-        scales = (refs - 1.0) / (sizes - 1.0)
-        scales = torch.where((refs == 1.0) & (sizes == 1.0), torch.ones_like(scales), scales)
-        centers = (sizes - 1.0) / 2.0
+        spatial_start_col = 1 if self.multimodal else 0
+        spatial_coords = coords[:, spatial_start_col : spatial_start_col + 3].float()
+        grid_sizes = coords[:, spatial_start_col + 3 : spatial_start_col + 6].float()
+        ref_sizes = coords[:, spatial_start_col + 6 : spatial_start_col + 9].float()
+        scales = (ref_sizes - 1.0) / (grid_sizes - 1.0)
+        scales = torch.where(
+            (ref_sizes == 1.0) & (grid_sizes == 1.0), torch.ones_like(scales), scales
+        )
+        centers = (grid_sizes - 1.0) / 2.0
         centers = torch.cat([torch.zeros_like(centers[:, :1]), centers[:, 1:]], dim=-1)
-        pos = (thw - centers) * scales
+        normalized_pos = (spatial_coords - centers) * scales
         if self.multimodal:
-            pos = torch.cat([coords[:, :1].float(), pos], dim=-1)
-        proj = pos.unsqueeze(-1) * bands
-        return torch.cat([proj.sin(), proj.cos()], dim=1).flatten(1)
+            normalized_pos = torch.cat([coords[:, :1].float(), normalized_pos], dim=-1)
+        angles = normalized_pos.unsqueeze(-1) * bands
+        return torch.cat([angles.sin(), angles.cos()], dim=1).flatten(1)
 
 
 class PreAdapter(nn.Module):
@@ -798,10 +879,15 @@ class PreAdapter(nn.Module):
         text_mask = modality == TEXT
         if text_mask.any():
             out[text_mask] = self.text_embedder(text.float()).to(out_dtype)
-        for mod, linear in ((AUDIO, self.audio_embedder), (VIDEO, self.video_embedder)):
-            rows = (modality == mod).nonzero().flatten()
-            if rows.numel() > 0:
-                out[rows] = linear(x[rows, : linear.in_features].float()).to(out_dtype)
+        for modality_id, embedder in (
+            (AUDIO, self.audio_embedder),
+            (VIDEO, self.video_embedder),
+        ):
+            modality_indices = (modality == modality_id).nonzero().flatten()
+            if modality_indices.numel() > 0:
+                out[modality_indices] = embedder(
+                    x[modality_indices, : embedder.in_features].float()
+                ).to(out_dtype)
         return out
 
 
@@ -825,11 +911,16 @@ class PostAdapter(nn.Module):
 
     def forward(self, x: torch.Tensor, modality: torch.Tensor) -> torch.Tensor:
         out = torch.zeros(x.shape[0], self.out_dim, dtype=torch.float32, device=x.device)
-        for mod, linear in ((VIDEO, self.final_linear_video), (AUDIO, self.final_linear_audio)):
-            rows = (modality == mod).nonzero().flatten()
-            if rows.numel() > 0:
-                normed = rms_norm(x[rows], None, [], 1e-6, torch.float32)
-                out[rows, : linear.out_features] = F.linear(normed, linear.weight.float())
+        for modality_id, head_linear in (
+            (VIDEO, self.final_linear_video),
+            (AUDIO, self.final_linear_audio),
+        ):
+            modality_indices = (modality == modality_id).nonzero().flatten()
+            if modality_indices.numel() > 0:
+                normed = rms_norm(x[modality_indices], None, [], 1e-6, torch.float32)
+                out[modality_indices, : head_linear.out_features] = F.linear(
+                    normed, head_linear.weight.float()
+                )
         return out
 
 
@@ -952,34 +1043,34 @@ class Magi2Transformer(nn.Module):
             assert cp.mesh is not None
             cp_size = cp.size
             cp_rank = cp.mesh.get_local_rank()
-            total_rows = x.shape[0]
-            if total_rows % cp_size != 0:
+            total_seq_len = x.shape[0]
+            if total_seq_len % cp_size != 0:
                 raise ValueError(
-                    f"sequence length ({total_rows}) must be divisible by cp ({cp_size})"
+                    f"sequence length ({total_seq_len}) must be divisible by cp ({cp_size})"
                 )
-            share = total_rows // cp_size
-            start, end = cp_rank * share, (cp_rank + 1) * share
+            chunk_len = total_seq_len // cp_size
+            rank_start, rank_end = cp_rank * chunk_len, (cp_rank + 1) * chunk_len
             is_text = modality == TEXT
-            text_start = int(is_text[:start].sum().item())
-            text_end = int(is_text[:end].sum().item())
+            text_start = int(is_text[:rank_start].sum().item())
+            text_end = int(is_text[:rank_end].sum().item())
             text = text[text_start:text_end]
-            x = x[start:end]
-            coords = coords[start:end]
-            modality = modality[start:end]
-            time_features = time_features[start:end]
+            x = x[rank_start:rank_end]
+            coords = coords[rank_start:rank_end]
+            modality = modality[rank_start:rank_end]
+            time_features = time_features[rank_start:rank_end]
 
         stream_dtype = self.block.layers[0].attention.linear_qkv.weight.dtype
         rope = self.pre_adapter.rope(coords)
         hidden = self.pre_adapter(x, text, modality, out_dtype=stream_dtype)
         # Out-of-place slice update to remain autograd-safe under activation checkpointing.
-        t_dim = time_features.shape[-1]
-        hidden = torch.cat([time_features.to(hidden.dtype), hidden[:, t_dim:]], dim=-1)
+        time_dim = time_features.shape[-1]
+        hidden = torch.cat([time_features.to(hidden.dtype), hidden[:, time_dim:]], dim=-1)
 
         ctx = ForwardContext(modality, valid)
-        hidden = hidden[ctx.perm]
+        hidden = hidden[ctx.sort_indices]
         for layer in self.block.layers:
             hidden = layer(hidden, rope, ctx)
-        hidden = hidden[ctx.inv_perm]
+        hidden = hidden[ctx.restore_indices]
 
         out = self.post_adapter(hidden, modality)
         if cp is not None and cp.enabled:
@@ -1012,5 +1103,4 @@ __all__ = [
     "attention_with_sinks",
     "rms_norm",
     "swiglu7",
-    "swiglu7_pair",
 ]

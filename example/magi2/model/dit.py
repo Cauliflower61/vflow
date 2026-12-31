@@ -458,7 +458,9 @@ class MultiHeadRouter(nn.Module):
 class MultiHeadGroupedExperts(nn.Module):
     """Stacked 3D SwiGLU7 experts (``W_gate_up``, ``W_down``) shardable on ``ep_mesh``."""
 
-    _GROUPED_MM_CHUNK = 512
+    # Keep chunks <= 64 experts so intermediate [N_chunk, 2 * expert_dim] activations stay small
+    # (well below CUTLASS's 1024-group cap and avoiding multi-GiB SwiGLU spikes on 720p / 20s).
+    _GROUPED_MM_CHUNK = 64
 
     def __init__(self, total_experts: int, head_dim: int, expert_dim: int) -> None:
         super().__init__()
@@ -526,6 +528,7 @@ class MultiHeadGroupedExperts(nn.Module):
                 chunk_tokens, gate_up_w.transpose(1, 2), offs=expert_offsets
             )
             hidden = swiglu7(gate_up_out).to(tokens.dtype)
+            del gate_up_out
             outputs.append(torch._grouped_mm(hidden, down_w.transpose(1, 2), offs=expert_offsets))
         return torch.cat(outputs, dim=0)
 
